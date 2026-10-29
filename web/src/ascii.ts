@@ -54,7 +54,7 @@ export function chart(pts: HistoryPoint[] | null | undefined, opts: ChartOptions
   const mn = Math.min(...values);
   const span = mx - mn || Math.max(Math.abs(mx) * 0.1, 1);
   const maxV = Math.ceil((mx + span * 0.08) * 100) / 100;
-  const minV = Math.floor((mn - span * 0.08) * 100) / 100;
+  const minV = mn >= 0 ? Math.max(0, Math.floor((mn - span * 0.08) * 100) / 100) : Math.floor((mn - span * 0.08) * 100) / 100;
 
   // 抽稀：步长取整，每步取均值
   const step = Math.max(1, Math.ceil(pts.length / W));
@@ -102,6 +102,11 @@ export function chart(pts: HistoryPoint[] | null | undefined, opts: ChartOptions
 function fmtShort(ts: number): string {
   const d = new Date(ts * 1000);
   const p = (n: number) => String(n).padStart(2, "0");
+  const now = new Date();
+  const isSameDay = d.getDate() === now.getDate() && d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+  if (!isSameDay) {
+    return (d.getMonth() + 1) + "/" + d.getDate() + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
   return p(d.getHours()) + ":" + p(d.getMinutes());
 }
 

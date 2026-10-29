@@ -134,7 +134,7 @@ class FrpCollector(Collector):
             r.raise_for_status()
             proxies = r.json().get("proxies", [])
             for p in proxies:
-                conf = p.get("conf", {})
+                conf = p.get("conf") or {}
                 tunnels.append(self._norm_tunnel(p, conf))
             return tunnels, "all"
         for ptype in PROXY_TYPES:
@@ -142,12 +142,13 @@ class FrpCollector(Collector):
             if r.status_code != 200:
                 continue
             for p in r.json().get("proxies", []):
-                conf = p.get("conf", {})
+                conf = p.get("conf") or {}
                 tunnels.append(self._norm_tunnel(p, conf))
         return tunnels, "per-type"
 
     @staticmethod
     def _norm_tunnel(p: dict, conf: dict) -> dict:
+        conf = conf or {}
         return {
             "tunnel_id": p.get("name"),
             "type": conf.get("type", p.get("type")),

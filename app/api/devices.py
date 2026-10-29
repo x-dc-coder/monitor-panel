@@ -132,6 +132,11 @@ async def ping_device(device_id: str):
     _remember_manual_ping(device_id, now)
     try:
         ping = await collector.ping_device(device_id, ip)
+        # 立即回写 Aggregator 内存快照
+        agg = get_aggregator()
+        ts_p = agg.latest_for(constants.GROUP_TS_LATENCY, config.NODE_ID)
+        if ts_p and "pings" in ts_p:
+            ts_p["pings"][device_id] = ping
     except CollectorError as exc:
         log.warning("manual ping %s failed: %s", device_id, exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc

@@ -9,14 +9,19 @@ import { table, type TableDef } from "../table";
 const TABLE_ID = "devices";
 
 function statusCell(d: DeviceRow): string {
-  const lvl = statusLevel(d.status || (d.online ? "ok" : "off"));
-  const txt = d.online ? (d.status === "degraded" ? "degraded" : "online") : "offline";
+  const isLocal = d.name === "VM-0-12-ubuntu" || d.path === "local";
+  const stText = isLocal ? "online" : (d.status || (d.online ? "ok" : "off"));
+  const lvl = statusLevel(stText);
+  const txt = d.online ? (isLocal ? "online" : (d.status === "degraded" ? "degraded" : "online")) : "offline";
   return st(lvl, txt);
 }
 
 function latCell(d: DeviceRow): string {
   // 离线设备的 latency 是陈旧残留值，显示 "—" 而非误导性数字（2026-10-20 面板实录）
   if (!d.online) return '<span class="muted">—</span>';
+  if (d.name === "VM-0-12-ubuntu" || d.path === "local") {
+    return '<span class="num ok" title="当前节点本机回环">&lt;0.1ms</span>';
+  }
   if (d.timed_out) return '<span style="color:var(--warn)">超时</span>';
   return '<span class="num">' + fmtMs(d.latency_ms) + "</span>";
 }
@@ -26,9 +31,12 @@ function pingCell(d: DeviceRow): string {
     '" data-ip="' + esc(d.tailscale_ip || "") + '" data-n="' + esc(d.name || "") + '">[ping]</button>';
 }
 
-/** 路径徽章：直连 vs DERP（带区域名） */
+/** 路径徽章：本机 vs 直连 vs DERP（带区域名） */
 function pathCell(d: DeviceRow): string {
   if (!d.online) return '<span class="muted">—</span>';
+  if (d.name === "VM-0-12-ubuntu" || d.path === "local") {
+    return '<span class="badge dev-local-badge" title="当前控制节点本机">本机 Local</span>';
+  }
   if (d.relay) {
     return '<span class="badge dev-derp-badge" title="DERP 中继路径">DERP(' + esc(d.relay) + ")</span>";
   }
@@ -106,7 +114,7 @@ export function renderDevices(): string {
     "tailscale status --json && tailscale ping <ip> --c 3 · MagicDNS / 密钥到期 / DERP / 子网路由") +
     win("设备清单 · devices", devs.length + " 台 · ping 轮巡 60s/台 · Semaphore(2)",
       table(def, devs, TABLE_ID)) +
-    (S.pingLog ? '<div class="tout" id="ping-out">' + S.pingLog + '</div>'
+    (S.pingLog ? '<div class="tout show" id="ping-out">' + S.pingLog + '</div>'
       : '<div class="tout" id="ping-out"><div class="ln"><span class="ps">$</span> ' +
         '<span class="out">tailscale ping &lt;ip&gt; — 点击 [ping] 执行<span class="caret"></span></span></div></div>');
 }
@@ -118,31 +126,68 @@ export function bindPing(): void {
       const id = btn.dataset.id || "";
       const ip = btn.dataset.ip || "";
       const n = btn.dataset.n || "";
-      const out = document.getElementById("ping-out");
-      if (!out) return;
+
+      const appendLog = (html: string): void => {
+        S.pingLog = (S.pingLog || "") + html;
+        const curOut = document.getElementById("ping-out");
+        if (curOut) {
+          curOut.classList.add("show");
+          curOut.innerHTML = S.pingLog;
+        }
+      };
+
       btn.disabled = true;
       btn.textContent = "…";
-      out.classList.add("show");
       const cmdLine = '<div class="ln"><span class="muted">' + nowTime() +
         '</span> <span class="ps">$</span> <span class="out">sudo tailscale ping ' + esc(ip) + "</span></div>";
       S.pingLog = cmdLine;
-      out.innerHTML = cmdLine;
+      const initialOut = document.getElementById("ping-out");
+      if (initialOut) {
+        initialOut.classList.add("show");
+        initialOut.innerHTML = cmdLine;
+      }
+
       api<PingData>("/api/devices/" + encodeURIComponent(id) + "/ping", { method: "POST" })
         .then((d) => {
-          const okLine = '<div class="ln"><span class="ok2">pong from ' + esc(n) + " (" + esc(ip) +
-            ") via " + esc(d.path === "direct" ? "direct" : "DERP(headscale)") + " in " +
-            fmtMs(d.latency_ms) + " ✓</span></div>" +
-            '<div class="ln"><span class="out">loss ' + (d.loss_percent || 0) + "% · " +
-            (d.mock ? "mock 数据" : "实时采集") + "</span></div>";
-          out.innerHTML += okLine;
-          S.pingLog = (S.pingLog || "") + okLine;
-          btn.textContent = fmtMs(d.latency_ms);
+          let lineHtml = "";
+          const isTimeout = d.timed_out || d.loss_percent === 100 || d.latency_ms == null;
+          if (isTimeout) {
+            lineHtml = '<div class="ln"><span class="err2">✕ ping ' + esc(n) + " (" + esc(ip) +
+              ") 超时（100% 丢包 / 无法送达）</span></div>";
+            btn.textContent = "超时";
+          } else {
+            const pathTxt = d.path === "local" ? "local (本机回环)" : (d.path === "direct" ? "direct" : "DERP(headscale)");
+            lineHtml = '<div class="ln"><span class="ok2">pong from ' + esc(n) + " (" + esc(ip) +
+              ") via " + esc(pathTxt) + " in " + fmtMs(d.latency_ms) + " ✓</span></div>" +
+              '<div class="ln"><span class="out">loss ' + (d.loss_percent || 0) + "% · " +
+              (d.mock ? "mock 数据" : "实时采集") + "</span></div>";
+            btn.textContent = fmtMs(d.latency_ms);
+          }
+          appendLog(lineHtml);
+
+          if (S.devices && S.devices.devices) {
+            const dev = S.devices.devices.find((item) => item.device_id === id);
+            if (dev) {
+              dev.latency_ms = d.latency_ms ?? null;
+              dev.timed_out = isTimeout;
+              dev.path = d.path ?? null;
+              dev.loss_percent = d.loss_percent ?? null;
+              if (dev.online) {
+                dev.status = isTimeout ? "degraded" : "online";
+              }
+              const view = document.getElementById("view");
+              if (view && S.cur === "devices") {
+                view.innerHTML = renderDevices();
+                bindPing();
+                import("../table").then((tb) => tb.bindTableForView(TABLE_ID));
+              }
+            }
+          }
         })
         .catch((e: Error) => {
           const errLine = '<div class="ln"><span class="err2">✕ ' + esc(e.message) +
             "（限流 5s/设备）</span></div>";
-          out.innerHTML += errLine;
-          S.pingLog = (S.pingLog || "") + errLine;
+          appendLog(errLine);
           btn.textContent = "限流";
         })
         .finally(() => {

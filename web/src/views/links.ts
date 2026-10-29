@@ -6,6 +6,13 @@ import { S } from "../state";
 import type { HistoryData } from "../types";
 import { esc, pageHead, st, tb, win } from "../ui";
 
+function procCell(alive: number | boolean | null | undefined, notApplicableLabel: string): string {
+  if (alive === null || alive === undefined) {
+    return '<span class="muted">— (' + esc(notApplicableLabel) + ')</span>';
+  }
+  return st(alive ? "ok" : "crit", alive ? "在线" : "DOWN");
+}
+
 export function renderLinks(): string {
   const frp = S.frp;
   const link = frp ? frp.link : [];
@@ -29,8 +36,8 @@ export function renderLinks(): string {
           return "<tr><td>" + esc(l.device_id) + '</td><td class="muted">' + esc(l.hostname || "—") +
             '</td><td class="num">' + fmtMs(l.latency_ms) + '</td><td class="num">' +
             fmtPct(l.packet_loss_percent) + "</td><td>" +
-            st(l.frpc_alive ? "ok" : "crit", l.frpc_alive ? "在线" : "DOWN") + "</td><td>" +
-            st(l.frps_alive ? "ok" : "crit", l.frps_alive ? "在线" : "DOWN") + "</td>" +
+            procCell(l.frpc_alive, "服务端") + "</td><td>" +
+            procCell(l.frps_alive, "客户端") + "</td>" +
             '<td class="num">' + bar(upF, barCls(up)) + " " +
             (l.bandwidth_up_kbps != null ? l.bandwidth_up_kbps + "k" : "—") + '</td><td class="num">' +
             bar(dnF, barCls(dn)) + " " +

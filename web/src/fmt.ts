@@ -39,3 +39,13 @@ export function nowTime(): string {
   const d = new Date();
   return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
 }
+
+export function fmtDuration(sec: number | null | undefined): string {
+  if (sec == null || isNaN(sec) || sec <= 0) return "—";
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m ${Math.floor(sec % 60)}s`;
+}

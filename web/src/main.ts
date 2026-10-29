@@ -8,7 +8,7 @@ import type {
   AlertsData, CertsData, DevicesData, FrpData, GrmData, HealthzData,
   HistoryData, NetworkData, OverviewData, ServicesData, TaishanData, UpdatesData,
 } from "./types";
-import { fmtDate, fmtTs } from "./fmt";
+import { fmtDate, fmtDuration, fmtTs } from "./fmt";
 import { guard } from "./guard";
 import { esc } from "./ui";
 import { isViewId, placeholder, views } from "./views";
@@ -78,6 +78,18 @@ function renderStatusbar(): void {
       footNodeEl.textContent = "—";
     }
   }
+
+  const countEl = document.getElementById("foot-node-count");
+  if (countEl) {
+    countEl.textContent = o.nodes && o.nodes.length > 0 ? o.nodes.length + " nodes" : "—";
+  }
+
+  const footUptimeEl = document.getElementById("foot-uptime");
+  if (footUptimeEl) {
+    const sec = S.healthz ? S.healthz.uptime : null;
+    footUptimeEl.textContent = fmtDuration(sec);
+  }
+
   const modeTxt = o.mode === "snapshot" ? "SNAPSHOT" : o.mock ? "MOCK" : "实时";
   document.getElementById("foot-mode")!.textContent = modeTxt;
   document.getElementById("foot-mode")!.style.color =
@@ -153,6 +165,10 @@ async function pollAlerts(): Promise<void> {
 async function pollHealthz(): Promise<void> {
   try {
     S.healthz = await api<HealthzData>("/api/healthz");
+    const footUptimeEl = document.getElementById("foot-uptime");
+    if (footUptimeEl && S.healthz) {
+      footUptimeEl.textContent = fmtDuration(S.healthz.uptime);
+    }
     if (S.cur === "settings") render();
   } catch { /* 静默 */ }
 }

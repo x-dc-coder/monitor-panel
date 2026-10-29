@@ -48,8 +48,11 @@ button{font-family:inherit;color:inherit;background:none;border:none;cursor:poin
 .nav .tree a .st.ok{background:var(--ok);box-shadow:0 0 6px var(--cyglow)}
 .nav .tree a .st.warn{background:var(--warn);box-shadow:0 0 6px rgba(233,180,92,.5)}
 .nav .tree a .st.crit{background:var(--crit);box-shadow:0 0 6px rgba(231,93,104,.5)}
-.nav .foot{padding:11px 18px;border-top:1px solid var(--line);color:var(--faint);font-size:10.5px}
-.nav .foot .ln{display:flex;justify-content:space-between;padding:1px 0}
+.nav .foot{padding:10px 14px;border-top:1px solid var(--line);color:var(--faint);font-size:10.5px}
+.nav .foot .ln-nodes{margin-bottom:6px;padding-bottom:5px;border-bottom:1px dashed rgba(255,255,255,.07)}
+.nav .foot .ln-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;color:var(--faint);font-size:9.5px;letter-spacing:.05em}
+.nav .foot .foot-chips{display:flex;flex-wrap:wrap;gap:4px 5px}
+.nav .foot .ln{display:flex;justify-content:space-between;align-items:center;padding:2px 0}
 .nav .foot b{color:var(--dim);font-weight:500}
 
 /* ================= 主区 ================= */
@@ -68,10 +71,10 @@ button{font-family:inherit;color:inherit;background:none;border:none;cursor:poin
 .statusbar .right{margin-left:auto;display:flex}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 
-.node-chip{margin-right:6px;cursor:pointer;padding:1px 5px;border-radius:2px;user-select:none;transition:background .15s,color .15s}
+.node-chip{display:inline-flex;align-items:center;white-space:nowrap;line-height:1;margin-right:0;padding:2.5px 5px;font-size:9.5px;border-radius:2px;user-select:none;transition:background .15s,color .15s;border:1px solid transparent}
 .node-chip:hover{background:var(--bg3);color:var(--cy)}
-.node-chip.active{background:var(--cyglow);color:var(--cy);border:1px solid var(--cy)}
-.node-chip.stale{color:var(--warn)}
+.node-chip.active{background:var(--cyglow);color:var(--cy);border-color:var(--cy);font-weight:600}
+.node-chip.stale{color:var(--warn);opacity:.85}
 
 /* ================= 视图通用 ================= */
 /* ================= 底部备案栏（布局内常驻，不遮挡内容） ================= */
@@ -371,6 +374,7 @@ select.tbtn option{background:var(--bg2);color:var(--fg)}
 .dev-host-cell{display:flex;flex-direction:column;gap:2px}
 .dev-dns-name{color:var(--dim);font-size:10.5px;letter-spacing:0}
 .dev-role-badges{display:flex;flex-wrap:wrap;gap:4px}
+.dev-local-badge{color:var(--ok);background:rgba(95,227,207,.15);border-color:rgba(95,227,207,.4);font-weight:600}
 .dev-derp-badge{color:var(--dim);background:var(--bg3);border-color:var(--line2)}
 .dev-direct-badge{color:var(--cy);background:rgba(95,227,207,.12);border-color:rgba(95,227,207,.3)}
 .dev-exit-badge{color:var(--amber);background:rgba(233,180,92,.15);border-color:var(--amber);font-weight:600}

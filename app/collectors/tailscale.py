@@ -235,6 +235,13 @@ class TailscaleCollector(Collector):
                     sudo=config.SUDO, timeout=config.PING_TIMEOUT * max(1, config.PING_PACKETS))
             # 一次输出可能含多个 pong（--c N 连发）；实测 tailscale ping 成功
             # 也返回 rc=1，以输出中是否含 pong 为准（不能只看退出码）
+            if "is local Tailscale IP" in out:
+                return {"device_id": device_id, "hostname": hostname,
+                        "tailscale_ip": ip, "latency_ms": 0.1,
+                        "latency_min_ms": 0.1,
+                        "path": "local",
+                        "loss_percent": 0.0,
+                        "timed_out": False, "ts": time.time(), "packets": [0.1]}
             for m in _PONG_RE.finditer(out):
                 samples.append(float(m.group(4)))
             if not samples:
@@ -269,6 +276,20 @@ class TailscaleCollector(Collector):
         data = await self._fetch_status()
         self_data = data.get("Self", {})
         self._devices = [self._norm_device("self", self_data, is_self=True)]
+        if self._devices[0].get("online"):
+            self_dev = self._devices[0]
+            self._ping_cache[self_dev["device_id"]] = {
+                "device_id": self_dev["device_id"],
+                "hostname": self_dev.get("name"),
+                "tailscale_ip": self_dev.get("tailscale_ip"),
+                "latency_ms": 0.1,
+                "latency_min_ms": 0.1,
+                "path": "local",
+                "loss_percent": 0.0,
+                "timed_out": False,
+                "ts": ts,
+                "packets": [0.1],
+            }
         peers = data.get("Peer", {}) or {}
         for key, p in peers.items():
             self._devices.append(self._norm_device(key, p))

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>monitor.dc-sy.cn — 统一链路监控</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="style.css?v=7dc30348">
+<link rel="stylesheet" href="style.css?v=0ba4595f">
 </head>
 <body data-theme="dark">
 <aside class="nav">
@@ -29,7 +29,10 @@
     <a href="#/settings" data-v="settings"><span class="gly">⚙</span><span class="tx">设置</span></a>
   </nav>
   <div class="foot">
-    <div class="ln"><span>node</span><b id="foot-node">—</b></div>
+    <div class="ln-nodes">
+      <div class="ln-title"><span>nodes</span><span id="foot-node-count" class="muted">—</span></div>
+      <div class="foot-chips" id="foot-node">—</div>
+    </div>
     <div class="ln"><span>mode</span><b id="foot-mode" style="color:var(--warn)">—</b></div>
     <div class="ln"><span>uptime</span><b id="foot-uptime">—</b></div>
   </div>
@@ -53,6 +56,6 @@
   </footer>
 </div>
 
-<script src="dist/app.js?v=e0727b92"></script>
+<script src="dist/app.js?v=f50f23f5"></script>
 </body>
 </html>

@@ -58,5 +58,5 @@ export async function api<T>(path: string, opts?: RequestInit): Promise<T> {
   if (!j.ok) {
     throw new ApiError(j.error || "API 返回 ok=false", r.status);
   }
-  return j.data;
+  return (j.data !== undefined ? j.data : (j as unknown as T));
 }
