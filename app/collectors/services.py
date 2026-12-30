@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ _TITLE_RE = re.compile(r"(?is)<title[^>]*>(.*?)</title>")
 _SERVER_RE = re.compile(r"(?im)^server:\s*(.+)$")
 _STATUS_RE = re.compile(r"HTTP/\d\.\d\s+(\d{3})")
 
-# mock 确定性服务样例（对齐 docs/架构设计/服务台账与端口约定.md 示例）
+# mock 确定性服务样例（对齐 docs/engineering/design/0003-monitor-service-registry-ports.md 示例）
 _MOCK_SERVICES = [
     {"device_id": "local", "device_name": "localhost", "tailscale_ip": "127.0.0.1",
      "port": 10000, "protocol": "http", "auto_name": "本地服务预览", "http_status": 200,
@@ -69,15 +70,68 @@ class ServicesCollector(Collector):
             self._sem = asyncio.Semaphore(config.SERVICES_CONCURRENCY)
         return self._sem
 
+    @staticmethod
+    def _is_public_ip(host: str) -> bool:
+        """判定是否为显式非回环公网 IP（排除 127.0.0.0/8、RFC1918、CGNAT 100.64.0.0/10 等）。"""
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return bool(addr.is_global and not addr.is_loopback)
+
+    def _explicit_public_hosts(self) -> list[str]:
+        """提取 SERVICES_EXTRA_PORTS 与 SERVICES_SCOPE_FILE 中显式声明的非回环公网 IP。"""
+        hosts: list[str] = []
+        seen: set[str] = set()
+        for key in (config.SERVICES_EXTRA_PORTS or {}):
+            if key in ("*", "local"):
+                continue
+            if self._is_public_ip(key) and key not in seen:
+                seen.add(key)
+                hosts.append(key)
+        # 触发一次 scope 文件加载/mtime 刷新
+        self._scope_ports("")
+        for host in (getattr(self, "_scope_cache", {}) or {}):
+            if self._is_public_ip(host) and host not in seen:
+                seen.add(host)
+                hosts.append(host)
+        return hosts
+
     def _targets(self) -> list[dict]:
-        """扫描目标：本机 + tailscale 在线设备（离线跳过，防超时放大）。"""
+        """扫描目标：
+        - 始终包含本机 local（127.0.0.1）
+        - SERVICES_SCAN_LAN_DEVICES=False（默认）：不再扫描全量 Tailscale 局域网节点，
+          仅补充 SERVICES_EXTRA_PORTS / SERVICES_SCOPE_FILE 中显式声明的非回环公网目标 IP
+        - SERVICES_SCAN_LAN_DEVICES=True：包含所有在线 Tailscale 设备（兼容历史全量行为）
+        """
         targets = [{"device_id": "local", "device_name": "localhost",
                     "tailscale_ip": "127.0.0.1"}]
-        for d in db.get_devices():
-            if d.get("online") and d.get("tailscale_ip"):
-                targets.append({"device_id": d["device_id"],
-                                "device_name": d.get("name") or d["device_id"],
-                                "tailscale_ip": d["tailscale_ip"]})
+        devices = db.get_devices()
+        seen_ips = {"127.0.0.1"}
+        if config.SERVICES_SCAN_LAN_DEVICES:
+            for d in devices:
+                ip = d.get("tailscale_ip")
+                if d.get("online") and ip and ip not in seen_ips:
+                    seen_ips.add(ip)
+                    targets.append({"device_id": d["device_id"],
+                                    "device_name": d.get("name") or d["device_id"],
+                                    "tailscale_ip": ip})
+            return targets
+
+        by_ip = {d["tailscale_ip"]: d for d in devices if d.get("tailscale_ip")}
+        for ip in self._explicit_public_hosts():
+            if ip in seen_ips:
+                continue
+            seen_ips.add(ip)
+            matched = by_ip.get(ip)
+            if matched:
+                targets.append({"device_id": matched["device_id"],
+                                "device_name": matched.get("name") or matched["device_id"],
+                                "tailscale_ip": ip})
+            else:
+                targets.append({"device_id": f"public:{ip}",
+                                "device_name": ip,
+                                "tailscale_ip": ip})
         return targets
 
     def _scope_ports(self, ip: str) -> list[int]:
@@ -152,17 +206,29 @@ class ServicesCollector(Collector):
 
     def _ports_for(self, target: dict,
                    registered: dict[tuple[str, int], dict]) -> list[int]:
-        """本轮端口集合：分片（游标推进）+ 已登记端口必探 + 约定区外 extra 必探。"""
+        """本轮端口集合：
+        - SERVICES_ACTIVE_SCAN_ENABLED=True：分片扫描 10000-19999 + 全部已登记端口 + extra + scope
+        - SERVICES_ACTIVE_SCAN_ENABLED=False（默认止血）：关闭分片扫描，仅探测
+          显式 extra、已启用 manual 登记、以及 scope 文件声明的公网端口
+        """
         device_id = target["device_id"]
-        batch = max(1, config.SERVICES_SCAN_BATCH)
-        chunk = list(range(self._cursor,
-                           min(self._cursor + batch, self._port_hi + 1)))
-        known = [port for (did, port) in registered
-                 if did == device_id and port not in chunk]
-        extra = [p for p in self._extra_ports_for(target["tailscale_ip"])
+        ip = target["tailscale_ip"]
+        if config.SERVICES_ACTIVE_SCAN_ENABLED:
+            batch = max(1, config.SERVICES_SCAN_BATCH)
+            chunk = list(range(self._cursor,
+                               min(self._cursor + batch, self._port_hi + 1)))
+            known = [port for (did, port) in registered
+                     if did == device_id and port not in chunk]
+        else:
+            chunk = []
+            known = [port for (did, port), row in registered.items()
+                     if did == device_id
+                     and row.get("source") == "manual"
+                     and (row.get("enabled") is None or bool(row.get("enabled")))]
+        extra = [p for p in self._extra_ports_for(ip)
                  if p not in chunk and p not in known]
-        # terraform 声明集（公网视角）：已放行端口也纳入必探，避免"声明了却不探"
-        scope = [p for p in self._scope_ports(target["tailscale_ip"])
+        # terraform 声明集（公网视角）：已放行端口纳入必探
+        scope = [p for p in self._scope_ports(ip)
                  if p not in chunk and p not in known and p not in extra]
         return chunk + known + extra + scope
 
@@ -334,7 +400,8 @@ class ServicesCollector(Collector):
                     }
                     rows.append(row)
                     result.add(f"reachable.{target['tailscale_ip']}:{port}", 0.0, ts)
-        self._advance_cursor()
+        if config.SERVICES_ACTIVE_SCAN_ENABLED:
+            self._advance_cursor()
         result.payload = {"services": rows, "range": [self._port_lo, self._port_hi],
                           "ts": ts, "mock": False}
         return result

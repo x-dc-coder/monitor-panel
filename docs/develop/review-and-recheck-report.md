@@ -1,19 +1,6 @@
----
-mdlineage:
-  schema: 1
-  id: monitor-panel.review-report
-  kind: report
-  status: active
-  topics: [review, feasibility]
-  created_at: 2026-08-15
-  updated_at: 2026-08-15
-  relations:
-    - type: related_to
-      target: monitor-panel.tech-design
-      reason: t3 评审与 t5 复审的评审对象为技术方案 v1.1
----
-
 # t3 评审报告：monitor.dc-sy.cn 统一链路监控面板 — 技术方案可行性审查
+
+> 更新日期：2026-08-15 · 关联模块：monitor（评审对象：[0001-monitor-tech-architecture.md](../engineering/design/0001-monitor-tech-architecture.md) 与 [0001-monitor-data-sources.md](../engineering/research/0001-monitor-data-sources.md)）
 
 > 评审人：reviewer ｜ 日期：2026-08-15
 > 评审对象：`design-tech.md`（架构师 t2 输出，396 行）+ `report-research.md`（研究员 t1 输出，含 A7/A8 补充，298 行，作为事实基准交叉核对）

@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+import json
 import logging
 import time
 
@@ -17,21 +19,94 @@ from app.collectors.base import CollectorResult, Metric
 
 log = logging.getLogger(__name__)
 
-# payload 落库前的大小防御：异常大上报（误配/恶意）不得撑爆快照表
-_TAISHAN_MAX_CANDIDATES = 20
-_TAISHAN_MAX_SUMMARY = 300
+_EVENT_MAX_ID_LEN = 80
+_EVENT_MAX_SUMMARY = 300
+_EVENT_MAX_EVIDENCE = 2000
 
 
-def _taishan_payload_guard(payload: dict) -> dict:
-    """截断 top_candidates 到前 20 条、summary 到 300 字符；其余字段原样透传。"""
-    out = dict(payload)
-    candidates = out.get("top_candidates")
-    if isinstance(candidates, list):
-        out["top_candidates"] = candidates[:_TAISHAN_MAX_CANDIDATES]
-    summary = out.get("summary")
-    if isinstance(summary, str):
-        out["summary"] = summary[:_TAISHAN_MAX_SUMMARY]
-    return out
+def parse_observed_at(value: object, fallback: float) -> float:
+    """解析统一事件的 observed_at（ISO 8601 或 epoch 秒），异常时回退接收时刻。"""
+    if value is None:
+        return fallback
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else fallback
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return fallback
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def normalize_alert_event(
+    raw: object,
+    *,
+    default_source: str | None = None,
+    default_node_id: str | None = None,
+    forced_node_id: str | None = None,
+    default_schema_version: int | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """校验并归一化单条统一告警事件；不合法返回 None。
+
+    契约（schema_version=1）：
+    {schema_version, event_id, source, node_id, rule_id, observed_at,
+     severity, state: firing|ok|suppressed, summary, ttl_sec, labels, evidence}
+    """
+    if not isinstance(raw, dict):
+        return None
+    ver = raw.get("schema_version", default_schema_version)
+    if isinstance(ver, bool) or ver != 1:
+        return None
+    state = str(raw.get("state") or "").strip()
+    if state not in constants.EVENT_STATES:
+        return None
+    source = str(raw.get("source") or default_source or "").strip()
+    node_id = str(forced_node_id or raw.get("node_id") or default_node_id or "").strip()
+    rule_id = str(raw.get("rule_id") or "").strip()
+    for val in (source, node_id, rule_id):
+        if not val or len(val) > _EVENT_MAX_ID_LEN or any(c in val for c in "\n\r"):
+            return None
+    severity = str(raw.get("severity") or constants.LEVEL_WARN).strip()
+    if severity not in constants.ALERT_LEVELS:
+        severity = constants.LEVEL_WARN
+    summary = str(raw.get("summary") or rule_id).replace("\n", " ").strip()[:_EVENT_MAX_SUMMARY]
+    ttl_raw = raw.get("ttl_sec")
+    ttl_sec: int | None = None
+    if isinstance(ttl_raw, int) and not isinstance(ttl_raw, bool) and ttl_raw > 0:
+        ttl_sec = ttl_raw
+    evidence_raw = raw.get("evidence")
+    evidence: str | None = None
+    if isinstance(evidence_raw, str):
+        evidence = evidence_raw.strip()[:_EVENT_MAX_EVIDENCE] or None
+    elif evidence_raw is not None:
+        try:
+            evidence = json.dumps(evidence_raw, ensure_ascii=False)[:_EVENT_MAX_EVIDENCE]
+        except (TypeError, ValueError):
+            evidence = str(evidence_raw)[:_EVENT_MAX_EVIDENCE]
+    ts = parse_observed_at(raw.get("observed_at"), time.time() if now is None else now)
+    return {
+        "schema_version": 1,
+        "source": source,
+        "node_id": node_id,
+        "rule_id": rule_id,
+        "severity": severity,
+        "state": state,
+        "summary": summary,
+        "ts": ts,
+        "ttl_sec": ttl_sec,
+        "evidence": evidence,
+    }
 
 
 class Aggregator:
@@ -345,6 +420,11 @@ class Aggregator:
                 first = row.get("first_seen_ts")
                 if first and ts - first < config.SERVICES_ALERT_MIN_AGE_S:
                     continue                      # 存活 <10min 的临时端口 → 不告警
+                last_seen = row.get("last_seen_ts") or row.get("updated_ts")
+                if (row.get("source") == "auto"
+                        and last_seen
+                        and ts - last_seen > config.SERVICES_PRUNE_CLOSED_S):
+                    continue                      # 已超清理窗口的永久 closed 行交 _prune_services 清理，不新插告警
                 # 连续 N 轮未开放才置 closed（采集器已防抖），此处补主动告警
                 self._alert(constants.LEVEL_WARN, src, f"服务 {name}（{ip}:{port}）下线")
             elif row.get("status") == "open":
@@ -456,45 +536,88 @@ class Aggregator:
         items = grm_provider.rows_to_items(result.node_id, rows, ts)
         db.upsert_update_items(result.node_id, items, prune=True)
 
-    # ---------------- taishan（dc-pi 出网质量：payload 快照 + 全节点失效告警） ----------------
-    def _on_taishan(self, result: CollectorResult, ts: float) -> None:
-        """payload 持久快照 + 全节点失效 P1 告警。
+    # ---------------- 统一事件契约入库 ----------------
+    async def ingest_events(self, events: list[dict]) -> int:
+        return await asyncio.to_thread(self._ingest_events_blocking, events)
 
-        qualified_count 从 result.metrics 读（白名单保证存在），不依赖 payload 契约；
-        ingest 的 events 字段会被静默丢弃，告警必须在此生成。
+    def _ingest_events_blocking(self, events: list[dict]) -> int:
+        applied = 0
+        for ev in events:
+            state = ev["state"]
+            node = ev["node_id"]
+            summary = ev["summary"]
+            msg = summary if summary.startswith(f"[{node}] ") else f"[{node}] {summary}"
+            inserted = db.apply_alert_event(
+                source=ev["source"],
+                node_id=node,
+                rule_id=ev["rule_id"],
+                state=state,
+                level=ev["severity"],
+                summary=msg,
+                ts=ev["ts"],
+                ttl_sec=ev.get("ttl_sec"),
+                schema_version=ev.get("schema_version", 1),
+                evidence=ev.get("evidence"),
+            )
+            if inserted and state == constants.EVENT_STATE_FIRING:
+                log.warning("alert[%s] %s:%s:%s: %s",
+                            ev["severity"], ev["source"], node, ev["rule_id"], msg)
+            applied += 1
+        return applied
+
+    # ---------------- log_sentinel（边缘哨兵规则快照） ----------------
+    def _on_log_sentinel(self, result: CollectorResult, ts: float) -> None:
+        """每轮快照：优先消费统一 payload.events，无 events 时回退旧 payload.rules。
+
+        两者共享统一去重键 log_sentinel:<node>:<rule_id>，避免升级过渡期出现双份告警。
         """
-        qualified = next((m.value for m in result.metrics
-                          if isinstance(m, Metric) and m.name == "qualified_count"), None)
         payload = result.payload or {}
-        src = "taishan:proxy"
-        if (qualified is not None and qualified <= 0) or payload.get("state") == "all_failed":
-            self._alert(constants.LEVEL_CRIT, src,
-                        "TaiShan 全部候选节点失效（三阶段测速零合格），dc-pi 出网不可用")
-        else:
-            db.resolve_alerts(src)
-        if payload:
-            db.upsert_taishan_snapshot(result.node_id, _taishan_payload_guard(payload), ts)
-
-    def check_taishan_stale(self, now: float | None = None) -> None:
-        """停报看门狗：最近一轮上报超 90min（3× timer 周期）→ warn，恢复 resolve。
-
-        冷启动（重启后内存无心跳）以快照表 updated_ts 为基准；从未上报过则不告警。
-        """
-        if not db.has_taishan_snapshot():
+        node = result.node_id
+        events = payload.get("events")
+        if isinstance(events, list):
+            normalized: list[dict] = []
+            for raw in events:
+                ev = normalize_alert_event(
+                    raw,
+                    default_source=constants.GROUP_LOG_SENTINEL,
+                    forced_node_id=node,
+                    default_schema_version=1,
+                    now=ts,
+                )
+                if ev is not None:
+                    normalized.append(ev)
+            self._ingest_events_blocking(normalized)
             return
-        now = time.time() if now is None else now
-        latest = max((v for (_, g), v in self.latest_ts.items()
-                      if g == constants.GROUP_TAISHAN), default=None)
-        if latest is None:
-            latest = db.taishan_updated_ts()
-        if latest is None:
+
+        rules = payload.get("rules")
+        if not isinstance(rules, list):
             return
-        src = "taishan:stale"
-        if now - latest > config.TAISHAN_STALE_S:
-            self._alert(constants.LEVEL_WARN, src,
-                        f"dc-pi TaiShan 超过 {config.TAISHAN_STALE_S // 60} 分钟未上报")
-        else:
-            db.resolve_alerts(src)
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            rule_id = str(rule.get("id") or "").strip()
+            if not rule_id or len(rule_id) > _EVENT_MAX_ID_LEN or any(c in rule_id for c in "\n\r"):
+                continue
+            state = str(rule.get("state") or "")
+            if state not in constants.EVENT_STATES:
+                continue
+            level = str(rule.get("level") or constants.LEVEL_WARN)
+            if level not in constants.ALERT_LEVELS:
+                level = constants.LEVEL_WARN
+            summary = str(rule.get("summary") or rule_id).replace("\n", " ").strip()[:_EVENT_MAX_SUMMARY]
+            # source 保留 log:<node>:<rule_id> 兼容旧查询，dedup_key 与统一事件契约对齐
+            inserted = db.apply_alert_event(
+                source=f"log:{node}:{rule_id}",
+                node_id=node,
+                rule_id=rule_id,
+                dedup_key=f"{constants.GROUP_LOG_SENTINEL}:{node}:{rule_id}",
+                state=state,
+                level=level,
+                summary=f"[{node}] {summary}",
+                ts=ts,
+            )
+            if inserted and state == constants.EVENT_STATE_FIRING:
+                log.warning("alert[%s] log:%s:%s: [%s] %s", level, node, rule_id, node, summary)
 
     # ---------------- 告警 ----------------
     @staticmethod
@@ -518,12 +641,6 @@ class Aggregator:
         probes = net_p.get("probes", [])
         grm_p = self.latest_for(constants.GROUP_GRM, nid)
         lab_p = self.latest_for(constants.GROUP_LAB, nid)
-        taishan_p = self.latest_for(constants.GROUP_TAISHAN, nid)
-        # payload 契约无顶层 score，从 samples 点查兜底（走 query_latest_metrics 索引点查，重启后仍有效）
-        taishan_score = taishan_p.get("score")
-        if taishan_score is None:
-            taishan_score = db.query_latest_metrics(
-                constants.GROUP_TAISHAN, ["score"], node_id=nid).get("score")
         node_ts = [v for (n, _), v in self.latest_ts.items() if n == nid]
         updated = max(node_ts, default=None)
         return {
@@ -594,13 +711,6 @@ class Aggregator:
                 "experiment": lab_p.get("experiment"),
                 "procs_top": lab_p.get("procs_top") or [],
                 "tags": lab_p.get("tags") or [],
-            },
-            "taishan": {
-                "active_node": taishan_p.get("active_node"),
-                "score": taishan_score,
-                "qualified_count": taishan_p.get("qualified_count"),
-                "state": taishan_p.get("state"),
-                "ts": taishan_p.get("ts"),
             },
             "alerts": {"unresolved": db.count_unresolved_alerts()},
             "nodes": [

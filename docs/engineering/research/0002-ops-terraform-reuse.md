@@ -1,39 +1,16 @@
----
-mdlineage:
-  schema: 1
-  id: monitor-panel.terraform-reuse-research
-  kind: report
-  status: active
-  topics: [terraform, architecture, certificates, integration]
-  created_at: 2026-10-20
-  updated_at: 2026-10-20
-  relations:
-    - type: related_to
-      target: monitor-panel.tech-design
-      reason: 评估技术方案采集层各功能改用 terraform 实现的边界，回应聚合展示定位
-    - type: related_to
-      target: monitor-panel.arch-requirements-review-20261020
-      reason: 承接其 R2 结论——面板聚焦聚合展示，采集供给方式需重新划分
----
-
 # terraform 功能替代调研报告（2026-10-20）
+
+> 调研日期：2026-10-20 · Scope：ops · 关联：[0001](./0001-monitor-data-sources.md) · [arch-requirements-review-2026-10-20.md](../../develop/arch-requirements-review-2026-10-20.md)
+
+## 背景
 
 > 调研方式：glm-5.3 与 Atria-Dawn 两个独立模型按同一任务书调研（Atria 按"并发调用工具"要求执行），
 > 主会话对关键事实逐条核实后才写入本报告。目标（用户原话）：监控各服务器、监控域名及更新证书等
 > 功能尽量复用 terraform，monitor-panel 聚焦"聚合多源数据并展示"。
 
-## 1. 核心结论（双模型一致）
+## 发现
 
-monitor-panel 的功能中只有**证书签发/续期**真正具备"声明式基础设施"语义；**跨机系统巡检**
-可由现有 terraform audit 管线承担采集（B 类）；其余采集器与告警聚合因**时效性（30s/60s）、
-localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留常驻进程。"聚合展示"目标经
-`/api/ingest`（生产已启用，2026-10-20 实测）零面板改动达成。
-
-**用户直觉的主要偏差点**：terraform 是"拉起式"工具（每次 apply 才运行，本机 WSL 触发），
-没有调度器、没有常驻心跳——它天然适合管理"配置与状态漂移"，不适合承担"节拍与实时性"。
-监控与续期、配置与采集、展示与聚合三层职责拆开后，terraform 的正确位置就清楚了（见 §5）。
-
-## 2. 事实基线（主会话逐条核实，含对任务书假设的修正）
+### 2. 事实基线（主会话逐条核实，含对任务书假设的修正）
 
 | 事实 | 核实结果 | 影响 |
 |---|---|---|
@@ -44,7 +21,7 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 | WSL 运行环境 | terraform 在 WSL 本机，随 Windows 睡眠/关机停止 | WSL 承担定时采集则数据覆盖率受开机时长限制（按每日 8h 睡眠估算约 67%），节假日连续多日断采 |
 | audit 管线现状 | `terraform apply -auto-approve` 约 4s，5 机并发 SSH，无定时器 | 具备承担 B 类采集的全部基础，缺的只是节拍（cron）与对接（ingest） |
 
-## 3. 功能判定矩阵
+### 3. 功能判定矩阵
 
 | 功能 | 周期 | glm 分类 | Atria 分类 | 一致性 | 采信结论 |
 |---|---|---|---|---|---|
@@ -61,7 +38,7 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 | API + 前端 | 5-10s 轮询 | C | C | 一致 | **C 保留**：用户目标的保留本体 |
 | 证书续期（certbot/acme.sh，服务器侧） | timer/cron | A（有保留条件）/不建议整体迁 | A（技术上）/建议不迁 | 一致（均不建议） | **续期留服务器，terraform 最多管"新域名首次签发"**（详见 §4） |
 
-## 4. 域名与证书专项（双模型结论一致，事实已修正）
+### 4. 域名与证书专项（双模型结论一致，事实已修正）
 
 **原则：到期监控（只读探针）与续期（写操作）必须分开评估，结论相反。**
 
@@ -82,7 +59,7 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
   acme provider；DNS **记录**纳管（A/CNAME/TXT）可用 aliyun provider（需新增 provider）或
   子域 NS 委托后用 tencentcloud——属可选档，先解决凭据入 state 问题再谈。
 
-## 5. 运行模式与可靠性（双模型一致，Atria 方案更完整）
+### 5. 运行模式与可靠性（双模型一致，Atria 方案更完整）
 
 - **高频 cron 跑 `terraform apply` 是反模式**（双模型一致否决）：timestamp trigger 使 state 每次
   dirty/膨胀、4s apply×高密度=纯开销、并发锁竞争。
@@ -94,7 +71,20 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 - **WSL 直跑定时采集的短板**（若坚持 WSL）：数据覆盖率随开关机波动、断采本身不可见（需面板加
   ts 陈旧检测）、`latency_ms` 测的是"家宽→服务器"而非服务器健康。
 
-## 6. 不建议迁移清单（合并后 8 条）
+## 结论
+
+### 1. 核心结论（双模型一致）
+
+monitor-panel 的功能中只有**证书签发/续期**真正具备"声明式基础设施"语义；**跨机系统巡检**
+可由现有 terraform audit 管线承担采集（B 类）；其余采集器与告警聚合因**时效性（30s/60s）、
+localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留常驻进程。"聚合展示"目标经
+`/api/ingest`（生产已启用，2026-10-20 实测）零面板改动达成。
+
+**用户直觉的主要偏差点**：terraform 是"拉起式"工具（每次 apply 才运行，本机 WSL 触发），
+没有调度器、没有常驻心跳——它天然适合管理"配置与状态漂移"，不适合承担"节拍与实时性"。
+监控与续期、配置与采集、展示与聚合三层职责拆开后，terraform 的正确位置就清楚了（见 §5）。
+
+### 6. 不建议迁移清单（合并后 8 条）
 
 1. tailscale ping 轮巡 + 手动 ping（进程内状态 + 交互功能）。
 2. services 服务台账（游标/生命周期/误报治理三件套）。
@@ -105,9 +95,9 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 7. 证书续期全迁 WSL terraform（§4 四重理由）。
 8. 高频 cron apply 模拟实时采集（反模式）。
 
-## 7. 迁移路线（三档）
+### 7. 迁移路线（三档）
 
-### 🟢 立即档（低成本、双模型一致）
+#### 🟢 立即档（低成本、双模型一致）
 1. **跨机巡检入面板**：cron（cloud 服务器，5min）跑 audit_all.py → 结果经 `/api/ingest` 入库
    （node_id=`tf-audit` 或每机一节点）→ 面板加"服务器台账"视图。面板侧改动仅一个只读视图 +
    ingest 侧零改动（契约同构）；audit 脚本加 ~30 行 POST 适配。
@@ -115,7 +105,7 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 3. **state 卫生**：确认 linux-ops 目录不入 git/网盘（目前非 git 仓库，安全）；如未来纳管先做
    密钥轮换方案。
 
-### 🟡 可选档（有收益、需先验证）
+#### 🟡 可选档（有收益、需先验证）
 4. **DNS 记录纳管**：先定凭据方案（aliyun provider 管理 hichina DNS，或子域 NS 委托），并解决
    DNS API 凭据避开 state 明文（env 注入路径待验证）。
 5. **证书第二视角**：`tls_certificate` data source 从家宽视角复核 8 域名，经 ingest 入库为独立
@@ -123,10 +113,10 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 6. **新域名首签走 terraform acme provider**（续期仍留服务器 timer）。
 7. **network 家宽视角探测**（WSL cron → 独立 node_id 入库，不替换原采集器）。
 
-### 🔴 不建议档
+#### 🔴 不建议档
 8. 证书续期全迁、§6 清单 1-6 与 8。
 
-## 8. 对接方式（分歧与仲裁）
+### 8. 对接方式（分歧与仲裁）
 
 | 方案 | glm 评价 | Atria 评价 | 仲裁 |
 |---|---|---|---|
@@ -134,7 +124,7 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 | `snapshots/*.json` | 仅适合演示 | ⚠ 陷阱（静态数据、停掉全部自采与告警） | 一致否决（生产不可用） |
 | **`/api/ingest`** | 中期最优 | ✅ 首选（生产已启用、契约同构、告警全链路复用） | **一致采纳为首选**：cron 在 cloud 侧可走 `127.0.0.1:8898` 直连，WSL 侧走 https+Bearer |
 
-## 9. 待验证疑点（遗留）
+### 9. 待验证疑点（遗留）
 
 1. **现网 8+ 域名的实际续期通道**：certbot timer（http-01）还是 acme.sh cron（dns-01）在跑？
    决定"续期留服务器"的具体基线（技术方案 E1 的 webblock 闭环状态）。
@@ -142,3 +132,10 @@ localhost 数据源约束、有状态防抖逻辑**三项硬约束必须保留�
 3. acme provider（lego 系）DNS 凭据能否经 env 注入避开 state 明文（可选档 4/6 的前置）。
 4. terraform 侧采集进面板的 group/node 命名规范（建议建 `infra` 命名空间，避免与 collector
    group 冲突——与架构审查报告 M6 的命名空间隔离建议合并处理）。
+
+## 参考
+
+- 技术方案：[0001-monitor-tech-architecture.md](../design/0001-monitor-tech-architecture.md)
+- 架构需求符合度审查：[arch-requirements-review-2026-10-20.md](../../develop/arch-requirements-review-2026-10-20.md)
+- `/api/ingest` 现行运维手册：[0001-ops-ingest-and-ops.md](../runbook/0001-ops-ingest-and-ops.md)
+- 证据来源：本仓 `app/config.py`、实测 `dig NS dc-sy.cn`、生产 `/api/ingest` 401 探针与 linux-ops terraform `audit_all.py` 巡检结果（详见正文「发现」节）

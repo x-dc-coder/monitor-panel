@@ -1,29 +1,13 @@
----
-mdlineage:
-  schema: 1
-  id: monitor-panel.arch-requirements-review-20261020
-  kind: report
-  status: active
-  topics: [architecture, requirements, multi-node, extensibility]
-  created_at: 2026-10-20
-  updated_at: 2026-10-20
-  relations:
-    - type: refines
-      target: monitor-panel.tech-design
-      reason: 以需求符合度结论补充技术方案 v1.1 的架构演进方向与触发条件
-    - type: related_to
-      target: monitor-panel.cloud2-ingest-runbook
-      reason: 多节点语义断链结论直接影响 cloud-2 接入手册的前置条件
----
-
 # 架构需求符合度交叉审查报告（2026-10-20）
+
+> 更新日期：2026-10-20 · 关联模块：monitor / api / ops（关联：[0001-monitor-tech-architecture.md](../engineering/design/0001-monitor-tech-architecture.md) · [0001-ops-ingest-and-ops.md](../engineering/runbook/0001-ops-ingest-and-ops.md)）
 
 > 审查方式：glm-5.3 与 Atria-Dawn 两个独立模型按同一任务书做"需求→架构"只读评审，
 > 主会话合并比对并核实关键证据。产品需求基线（用户给出）：
 > ① 聚合多源数据（服务器运维、Tailscale 网关、各服务站点探测等）；
 > ② 支持其他服务灵活接入（releases 面板为首个非监控源）；
 > ③ 多节点扩展（cloud-2 经 /api/ingest 上报，当前 INGEST_ENABLED 默认 false）。
-> 代码级伴生发现（认证、prune、manual 行覆盖等）见《交叉审查报告-2026-10-20》。
+> 代码级伴生发现（认证、prune、manual 行覆盖等）见 [cross-review-report-2026-10-20.md](./cross-review-report-2026-10-20.md)。
 
 ## 1. 结论速览
 
@@ -48,9 +32,9 @@ mdlineage:
 `CollectorResult → Aggregator.ingest() → samples 入库 + 内存快照 + _on_<group> 阈值/告警` 管道
 （`app/collectors/__init__.py` 注册表、`app/services/aggregator.py` 派发）。
 站点 http 探测由 services 台账承担，证书已演进为 SNI 主动探测。
-单体单 worker 是有论证的设计决策（docs/架构设计/技术方案.md §2.1），当前数据量（约 5.8 万行/天）下正确。
+单体单 worker 是有论证的设计决策（docs/engineering/design/0001-monitor-tech-architecture.md §2.1），当前数据量（约 5.8 万行/天）下正确。
 
-**R2 服务灵活接入：部分满足。** grm 作为首个非监控源全链跑通（docs/架构设计/release-monitor.md 有契约、降级语义、测试），
+**R2 服务灵活接入：部分满足。** grm 作为首个非监控源全链跑通（docs/engineering/design/0002-monitor-release-monitor.md 有契约、降级语义、测试），
 前端也有 `registerUpdateProvider` 渲染注册。但通用化未兑现：
 - `UpdateProvider.fetch()` 与 `fetch_all()` **无任何生产调用方**（PROVIDERS 注册表只被
   `/api/updates` 拿来列名单）——抽象口留了，管道没接；grm 实际靠 collector + aggregator
@@ -60,10 +44,10 @@ mdlineage:
   state → 导航 → 文档。编译期保障仅 ViewId 联合与 types.gen 漂移检查两处。
 
 **R3 多节点：部分满足，语义系统性断链。** "预留"层兑现得好：7 张表全带 node_id、
-ingest 契约/认证/nginx 豁免/404 不可发现均有测试（docs/运维手册/cloud2-ingest-runbook.md）。但"语义"层断链：
+ingest 契约/认证/nginx 豁免/404 不可发现均有测试（docs/engineering/runbook/0001-ops-ingest-and-ops.md）。但"语义"层断链：
 内存快照无节点维度（下游 API 全部跟着错）、history 无 node 过滤（跨节点混算平均）、
 节点注册表/心跳未通电（`touch_node` 死代码）、ingest 不校验 node 注册且单 token 无 per-node
-绑定、前端零节点维度（foot-node 只显 `nodes[0]`）。docs/运维手册/cloud2-ingest-runbook.md 所述"同仓库轻量 agent"在仓库中
+绑定、前端零节点维度（foot-node 只显 `nodes[0]`）。docs/engineering/runbook/0001-ops-ingest-and-ops.md 所述"同仓库轻量 agent"在仓库中
 不存在。当前定位宜更准确表述为"单节点面板 + 远端上报半通道"。
 
 ## 3. 共识架构问题（按影响排序）
@@ -78,7 +62,7 @@ ingest 契约/认证/nginx 豁免/404 不可发现均有测试（docs/运维手�
 | A6 | **新增数据源改动面 14+ 处**，无注册表可查，`_on_<group>` 命名约定派发且无启动期校验（漏写 handler 静默降级为仅 samples 落库）；handler 内混杂快照表写入/阈值/告警/派生指标四种职责 | `aggregator.py:49-59` | 双方一致（Atria 给出明细清单） |
 | A7 | **存储生命周期碎片化**：samples 30d retention（cleanup）、grm prune 在 upsert 参数、services 生命周期在 aggregator、update_items 无 prune 无保留期；高 churn 源接入无机制可复用 | `db.py`、`config.py:204` | 双方一致 |
 | A8 | **ingest 契约过宽**：任意 node_id/group 接受、无节点白名单（samples 级有 metric 白名单 `is_valid_metric`，payload 级无校验） | `api/ingest.py`、`db.insert_samples` | 双方一致（glm 疑点经核实：metric 白名单存在，payload/node 级缺失） |
-| A9 | **单 worker + 单 SQLite + 内存快照是结构性天花板**：当前量级下不算缺陷，列出备查 | docs/架构设计/技术方案.md §2.1 评估 | 双方一致（当前无需动） |
+| A9 | **单 worker + 单 SQLite + 内存快照是结构性天花板**：当前量级下不算缺陷，列出备查 | docs/engineering/design/0001-monitor-tech-architecture.md §2.1 评估 | 双方一致（当前无需动） |
 | A10 | **lab_monitor 是"用 ingest 通道做本地扩展"的事实特例**（已现网核实）：仓库内无 lab collector/handler，纯靠 dc-desktop 转发器经 /api/ingest 上报；生产 `INGEST_ENABLED=1`（空 POST 实测 401 非 404）——ingest 事实上已是开放的第三方源通道，A1 快照覆盖风险属现状暴露面；`monitor_nodes` 无 lab 节点注册，近 30 天 samples 零 `lab_monitor` 行（转发器休眠或仅 payload） | 401 探针 + 只读 SQL + 白名单核对 | 双方一致 + 主会话现网核实 |
 | A11 | **前端视图注册好但数据轮询中心化**：新源要同时改 view + state 两处，与 registerUpdateProvider 的解耦意图不一致 | `main.ts`、`state.ts` | glm |
 
@@ -99,7 +83,7 @@ SSE/WebSocket（与采集周期匹配）。
 |---|---|---|---|
 | M1 | `latest`/`latest_ts` 键改 `(node_id, group)`，各读侧 API 加 `node` 参数（默认本机） | A1/R3 | 内存结构 + 读侧改造 + 单测同步；约半天，低风险 |
 | M2 | `query_history` + `/api/history` 加 node_id 过滤 | A2/I2 | SQL + 索引评估；默认行为保持兼容 |
-| M3 | ingest 调 `touch_node` 心跳 + 校验 node_id 已注册（未知 400）；评估 per-node token | A3/R3 安全 | 1 文件 + 更新 docs/运维手册/cloud2-ingest-runbook.md |
+| M3 | ingest 调 `touch_node` 心跳 + 校验 node_id 已注册（未知 400）；评估 per-node token | A3/R3 安全 | 1 文件 + 更新 docs/engineering/runbook/0001-ops-ingest-and-ops.md |
 | M4 | `_on_grm` 的 update_items 改 `prune=True`；`/api/updates` degraded 去硬编码 | A5/R2 | 2 处，与交叉审查 P1-3 同一修复 |
 | M5 | 前端 foot-node 展示全部节点 + last_seen 失联标色 | A3/R3 | `main.ts` 少量 + CSS |
 | M6 | 明确 lab_monitor 归宿：补 collector 或文档化"ingest 为第三方源通道"并隔离 group 命名空间 | A10/R2 | 文档 + 命名，不改行为 |
@@ -118,7 +102,7 @@ SSE/WebSocket（与采集周期匹配）。
    cleanup 与 services 两条既有先例。
 3. **前端导航运行时注册**：`/api/sources` 驱动导航与轮询（保留 ViewId 联合类型兜底编译期检查）。
 4. **多节点完整语义**：overview 节点化 + 前端节点选择器 + samples 索引含 node_id +
-   docs/运维手册/cloud2-ingest-runbook.md 承诺的轻量 agent 实现。
+   docs/engineering/runbook/0001-ops-ingest-and-ops.md 承诺的轻量 agent 实现。
 
 ## 5. 服务器侧确认结果（2026-10-20 terraform 巡检 + 行为探针）
 
@@ -137,8 +121,8 @@ SSE/WebSocket（与采集周期匹配）。
 
 ## 6. 与既有文档的关系
 
-- 本报告的 M1/M2/M3 是《cloud2-ingest-runbook》未来的前置条件，建议接入前把这三项
+- 本报告的 M1/M2/M3 是[0001-ops-ingest-and-ops.md](../engineering/runbook/0001-ops-ingest-and-ops.md)未来的前置条件，建议接入前把这三项
   完成并回写 runbook。
 - 代码级伴生缺陷（认证 fail-fast、manual 行覆盖、prune 缺失等）的修复清单与优先级
-  见《交叉审查报告-2026-10-20》§5。
+  见 [cross-review-report-2026-10-20.md](./cross-review-report-2026-10-20.md) §5。
 - 两份审查报告均建议沉淀为 issue 跟踪；结构性调整（4.3）在触发条件出现前不立项。

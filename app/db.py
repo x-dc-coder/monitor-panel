@@ -82,12 +82,20 @@ CREATE INDEX IF NOT EXISTS idx_samples_node
   ON samples(node_id, metric_group, metric_name, ts);
 
 CREATE TABLE IF NOT EXISTS alerts (
-  id       INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts       REAL NOT NULL,
-  level    TEXT NOT NULL,
-  source   TEXT NOT NULL,
-  message  TEXT NOT NULL,
-  resolved INTEGER DEFAULT 0
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts             REAL NOT NULL,
+  level          TEXT NOT NULL,
+  source         TEXT NOT NULL,
+  message        TEXT NOT NULL,
+  resolved       INTEGER DEFAULT 0,
+  state          TEXT DEFAULT 'active',
+  dedup_key      TEXT,
+  schema_version INTEGER DEFAULT 1,
+  node_id        TEXT,
+  rule_id        TEXT,
+  ttl_sec        INTEGER,
+  expires_at     REAL,
+  evidence       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_source ON alerts(source, ts);
 
@@ -155,12 +163,6 @@ CREATE TABLE IF NOT EXISTS update_items (
   UNIQUE(node_id, provider, item_key)
 );
 CREATE INDEX IF NOT EXISTS idx_update_items ON update_items(provider, is_new);
-
-CREATE TABLE IF NOT EXISTS taishan_snapshot (
-  node_id    TEXT PRIMARY KEY,   -- 上报节点（dc-pi）
-  payload    TEXT NOT NULL,      -- JSON：active_node/state/summary/top_candidates/...
-  updated_ts REAL NOT NULL
-);
 """
 
 
@@ -199,6 +201,17 @@ _DEVICE_MIGRATION_COLS = {
     "key_expiry_ts": "REAL", "dns_name": "TEXT", "subnet_routes": "TEXT",
     "allowed_ips": "TEXT", "exit_node": "INTEGER DEFAULT 0",
     "exit_node_option": "INTEGER DEFAULT 0",
+}
+
+_ALERT_MIGRATION_COLS = {
+    "state": "TEXT DEFAULT 'active'",
+    "dedup_key": "TEXT",
+    "schema_version": "INTEGER DEFAULT 1",
+    "node_id": "TEXT",
+    "rule_id": "TEXT",
+    "ttl_sec": "INTEGER",
+    "expires_at": "REAL",
+    "evidence": "TEXT",
 }
 
 
@@ -265,6 +278,52 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(f"ALTER TABLE devices ADD COLUMN {col} {decl}")
         except sqlite3.Error:
             log.warning("db: migrate devices.%s failed", col, exc_info=True)
+    _migrate_alerts(conn)
+
+
+def _migrate_alerts(conn: sqlite3.Connection) -> None:
+    """alerts 四态生命周期增量迁移（老库零破坏）+ 回填 + 退役 TaiShan 告警清理。"""
+    try:
+        cols = {r["name"] for r in conn.execute(
+            "PRAGMA table_info(alerts)").fetchall()}
+        state_added = "state" not in cols
+        for col, decl in _ALERT_MIGRATION_COLS.items():
+            if col not in cols:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} {decl}")
+        # 历史行回填：
+        # ALTER TABLE ADD COLUMN state TEXT DEFAULT 'active' 会给已有 resolved=1 行
+        # 自动填入 'active'，因此首次新增 state 列时必须按 resolved 全量回填。
+        if state_added:
+            conn.execute(
+                "UPDATE alerts SET state = CASE WHEN resolved=1 THEN 'resolved' ELSE 'active' END")
+        else:
+            conn.execute(
+                "UPDATE alerts SET state = CASE WHEN resolved=1 THEN 'resolved' ELSE 'active' END "
+                "WHERE state IS NULL OR state = ''")
+        conn.execute(
+            "UPDATE alerts SET dedup_key = source "
+            "WHERE dedup_key IS NULL OR dedup_key = ''")
+        conn.execute(
+            "UPDATE alerts SET schema_version = 1 WHERE schema_version IS NULL")
+        # 保持 resolved 同步兼容
+        conn.execute(
+            "UPDATE alerts SET resolved = 0 WHERE state = 'active' AND resolved != 0")
+        conn.execute(
+            "UPDATE alerts SET resolved = 1 "
+            "WHERE state IN ('resolved', 'expired') AND resolved != 1")
+        # 索引必须在增量列存在后再建（防止老库建库脚本报错）
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(dedup_key, state)")
+        # 幂等清理已退役 TaiShan 的残留未解决告警（保留历史表不强制 DROP）
+        cur = conn.execute(
+            "UPDATE alerts SET state='resolved', resolved=1 "
+            "WHERE (state='active' OR resolved=0) "
+            "AND (source IN ('taishan:stale', 'taishan:proxy') OR source LIKE 'taishan:%')")
+        conn.commit()
+        if cur.rowcount:
+            log.info("db: resolved %d retired taishan alert(s)", cur.rowcount)
+    except sqlite3.Error:
+        log.error("db: migrate alerts failed", exc_info=True)
 
 
 def close() -> None:
@@ -534,53 +593,6 @@ def get_tunnels(node_id: str | None = None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-# ---------------- taishan_snapshot（TaiShan 出网质量：单行/节点，跨重启保留） ----------------
-def upsert_taishan_snapshot(node_id: str, payload: dict, ts: float) -> None:
-    """taishan payload 快照（单行/节点）。ON CONFLICT(node_id) DO UPDATE。"""
-    conn = _cursor()
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    with _lock:
-        conn.execute(
-            "INSERT INTO taishan_snapshot(node_id, payload, updated_ts) VALUES (?, ?, ?) "
-            "ON CONFLICT(node_id) DO UPDATE SET payload=excluded.payload, "
-            "updated_ts=excluded.updated_ts",
-            (node_id, body, ts))
-        conn.commit()
-
-
-def get_taishan_snapshot(node_id: str) -> dict | None:
-    """PK 点查：返回 payload dict；payload 无 ts 时回填快照写入时刻。"""
-    conn = _cursor()
-    with _lock:
-        row = conn.execute(
-            "SELECT payload, updated_ts FROM taishan_snapshot WHERE node_id=?",
-            (node_id,)).fetchone()
-    if row is None:
-        return None
-    data = json.loads(row["payload"])
-    if not isinstance(data, dict):
-        return None
-    data.setdefault("ts", row["updated_ts"])
-    return data
-
-
-def has_taishan_snapshot() -> bool:
-    """是否曾有过上报（停报看门狗区分冷启动与真停报）。"""
-    conn = _cursor()
-    with _lock:
-        row = conn.execute("SELECT 1 FROM taishan_snapshot LIMIT 1").fetchone()
-    return row is not None
-
-
-def taishan_updated_ts() -> float | None:
-    """快照表最近写入时刻（重启后内存无心跳时的看门狗基准）。"""
-    conn = _cursor()
-    with _lock:
-        row = conn.execute(
-            "SELECT MAX(updated_ts) AS ts FROM taishan_snapshot").fetchone()
-    return float(row["ts"]) if row and row["ts"] is not None else None
-
-
 # ---------------- services（服务台账：自动发现 + 探活快照） ----------------
 _SERVICE_DEFAULTS = {
     "device_name": None, "tailscale_ip": None, "name": None, "auto_name": None,
@@ -816,52 +828,106 @@ def get_update_items(node_id: str | None = None,
     return [dict(r) for r in rows]
 
 
-# ---------------- alerts ----------------
-def insert_alert(level: str, source: str, message: str,
-                 cooldown_s: float | None = None) -> bool:
-    """带冷却插入 + 未解决去重（2026-08-24 审查修复）。
+# ---------------- alerts（四态生命周期：active / resolved / suppressed / expired） ----------------
+def apply_alert_event(
+    *,
+    source: str,
+    state: str,
+    node_id: str | None = None,
+    rule_id: str | None = None,
+    level: str = constants.LEVEL_WARN,
+    summary: str = "",
+    ts: float | None = None,
+    ttl_sec: int | None = None,
+    schema_version: int = 1,
+    evidence: str | None = None,
+    dedup_key: str | None = None,
+    cooldown_s: float | None = None,
+) -> bool:
+    """统一告警事件处理入口（支撑新事件契约与旧 insert_alert/resolve_alerts）。
 
-    语义（两层）：
-    1. 该 source 已有**未解决**告警 → 只刷新其 ts（持续故障保持单条 active 行，
-       不再随冷却到期线性堆积——曾致 7 天 310 条同源未解决告警淹没真实告警）
-    2. 无未解决行但冷却窗口内有同 (source, message) 的已解决记录 → 冷却跳过
-       （恢复→再故障场景仍受冷却抑制）
-
-    返回 True=新插入，False=去重/冷却跳过。
+    - 去重键默认 f"{source}:{node_id}:{rule_id}"（缺 node_id/rule_id 时退化为 source）
+    - state == "firing"（落库 active）：同 dedup_key 已有 active 行时仅刷新字段不插新行
+    - state == "ok"（落库 resolved）：仅关闭同 dedup_key 的 active 告警
+    - state == "suppressed"：不新建、不清除现有告警
+    - resolved 列同步兼容：active->0，resolved/expired->1
     """
+    if state == constants.EVENT_STATE_SUPPRESSED:
+        return False
+    key = dedup_key or (
+        f"{source}:{node_id}:{rule_id}" if (node_id and rule_id) else source
+    )
+    if state == constants.EVENT_STATE_OK:
+        conn = _cursor()
+        with _lock:
+            cur = conn.execute(
+                "UPDATE alerts SET state='resolved', resolved=1 "
+                "WHERE dedup_key=? AND state='active'",
+                (key,))
+            conn.commit()
+        return cur.rowcount > 0
+    if state != constants.EVENT_STATE_FIRING:
+        return False
+
     if level not in constants.ALERT_LEVELS:
         level = constants.LEVEL_WARN
     cooldown_s = cooldown_s if cooldown_s is not None else config.ALERT_COOLDOWN_S
+    now = time.time() if ts is None else float(ts)
+    valid_ttl = int(ttl_sec) if (ttl_sec is not None and ttl_sec > 0) else None
+    expires_at = (now + valid_ttl) if valid_ttl is not None else None
+    message = summary or rule_id or source
+
     conn = _cursor()
     with _lock:
-        now = time.time()
         active = conn.execute(
-            "SELECT id FROM alerts WHERE source=? AND resolved=0 "
-            "ORDER BY ts DESC LIMIT 1", (source,)).fetchone()
+            "SELECT id FROM alerts WHERE dedup_key=? AND state='active' "
+            "ORDER BY ts DESC LIMIT 1", (key,)).fetchone()
         if active:
-            conn.execute("UPDATE alerts SET ts=?, message=? WHERE id=?",
-                         (now, message, active["id"]))
+            conn.execute(
+                "UPDATE alerts SET ts=?, message=?, level=?, expires_at=?, "
+                "ttl_sec=?, evidence=?, schema_version=? WHERE id=?",
+                (now, message, level, expires_at, valid_ttl,
+                 evidence, schema_version, active["id"]))
             conn.commit()
             return False
-        row = conn.execute(
-            "SELECT id FROM alerts WHERE source=? AND message=? "
-            "AND ts > ? ORDER BY ts DESC LIMIT 1",
-            (source, message, now - cooldown_s)).fetchone()
-        if row:
-            return False
+        if cooldown_s > 0:
+            row = conn.execute(
+                "SELECT id FROM alerts WHERE dedup_key=? AND message=? "
+                "AND ts > ? ORDER BY ts DESC LIMIT 1",
+                (key, message, now - cooldown_s)).fetchone()
+            if row:
+                return False
         conn.execute(
-            "INSERT INTO alerts(ts, level, source, message, resolved) VALUES (?, ?, ?, ?, 0)",
-            (now, level, source, message))
+            "INSERT INTO alerts(ts, level, source, message, resolved, state, "
+            "dedup_key, schema_version, node_id, rule_id, ttl_sec, expires_at, evidence) "
+            "VALUES (?, ?, ?, ?, 0, 'active', ?, ?, ?, ?, ?, ?, ?)",
+            (now, level, source, message, key, schema_version,
+             node_id, rule_id, valid_ttl, expires_at, evidence))
         conn.commit()
     return True
 
 
+def insert_alert(level: str, source: str, message: str,
+                 cooldown_s: float | None = None) -> bool:
+    """带冷却插入 + 未解决去重（兼容旧调用，内部映射到 dedup_key=source）。"""
+    return apply_alert_event(
+        source=source,
+        state=constants.EVENT_STATE_FIRING,
+        level=level,
+        summary=message,
+        dedup_key=source,
+        cooldown_s=cooldown_s,
+    )
+
+
 def resolve_alerts(source: str) -> int:
-    """条件恢复时把该 source 的未解决告警置为已解决。"""
+    """条件恢复时把匹配 source 或 dedup_key 的 active 告警置为 resolved。"""
     conn = _cursor()
     with _lock:
-        cur = conn.execute("UPDATE alerts SET resolved=1 WHERE source=? AND resolved=0",
-                           (source,))
+        cur = conn.execute(
+            "UPDATE alerts SET state='resolved', resolved=1 "
+            "WHERE (dedup_key=? OR source=?) AND state='active'",
+            (source, source))
         conn.commit()
     return cur.rowcount
 
@@ -870,7 +936,7 @@ def get_alerts(limit: int = 50, unresolved_only: bool = False) -> list[dict]:
     conn = _cursor()
     sql = "SELECT * FROM alerts"
     if unresolved_only:
-        sql += " WHERE resolved=0"
+        sql += " WHERE state='active'"
     sql += " ORDER BY ts DESC LIMIT ?"
     with _lock:
         rows = conn.execute(sql, (limit,)).fetchall()
@@ -880,28 +946,27 @@ def get_alerts(limit: int = 50, unresolved_only: bool = False) -> list[dict]:
 def count_unresolved_alerts() -> int:
     conn = _cursor()
     with _lock:
-        row = conn.execute("SELECT COUNT(*) AS n FROM alerts WHERE resolved=0").fetchone()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM alerts WHERE state='active'").fetchone()
     return int(row["n"])
 
 
 def dedup_unresolved_alerts() -> int:
-    """同 source 未解决告警压缩为最新一条（2026-08-24 审查：历史堆积治理）。
-
-    insert_alert 去重只防新增不清理存量（曾 7 天堆出同源 310 条）；
-    服务启动时调用一次，幂等。
-    """
+    """同 dedup_key 未解决告警压缩为最新一条（兼容无 dedup_key 历史行）。"""
     conn = _cursor()
     with _lock:
         cur = conn.execute(
-            "UPDATE alerts SET resolved=1 WHERE resolved=0 AND id NOT IN "
-            "(SELECT MAX(id) FROM alerts WHERE resolved=0 GROUP BY source)")
+            "UPDATE alerts SET state='resolved', resolved=1 "
+            "WHERE state='active' AND id NOT IN "
+            "(SELECT MAX(id) FROM alerts WHERE state='active' "
+            " GROUP BY COALESCE(NULLIF(dedup_key, ''), source))")
         conn.commit()
     return cur.rowcount
 
 
 # ---------------- 清理 ----------------
 def cleanup(now: float | None = None) -> dict:
-    """过期样本/告警清理 + 设备残留清理 + WAL checkpoint（每小时由调度器触发）。"""
+    """过期告警 TTL 流转 + 过期样本/告警/设备清理 + WAL checkpoint。"""
     now = now or time.time()
     conn = _cursor()
     sample_cutoff = now - config.SAMPLE_RETENTION_DAYS * 86400
@@ -910,15 +975,19 @@ def cleanup(now: float | None = None) -> dict:
     # 会永久残留并污染设备表——2026-10-20 面板实录 dc-laptop 双行）
     device_cutoff = now - config.DEVICE_RESIDENCE_DAYS * 86400
     with _lock:
+        cur_exp = conn.execute(
+            "UPDATE alerts SET state='expired', resolved=1 "
+            "WHERE state='active' AND expires_at IS NOT NULL AND expires_at < ?",
+            (now,))
         cur1 = conn.execute("DELETE FROM samples WHERE ts < ?", (sample_cutoff,))
         cur2 = conn.execute("DELETE FROM alerts WHERE ts < ?", (alert_cutoff,))
         cur3 = conn.execute("DELETE FROM devices WHERE updated_ts < ?", (device_cutoff,))
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    log.info("cleanup: samples=%d alerts=%d devices=%d",
-             cur1.rowcount, cur2.rowcount, cur3.rowcount)
-    return {"samples": cur1.rowcount, "alerts": cur2.rowcount,
-            "devices": cur3.rowcount}
+    log.info("cleanup: expired=%d samples=%d alerts=%d devices=%d",
+             cur_exp.rowcount, cur1.rowcount, cur2.rowcount, cur3.rowcount)
+    return {"expired": cur_exp.rowcount, "samples": cur1.rowcount,
+            "alerts": cur2.rowcount, "devices": cur3.rowcount}
 
 
 async def cleanup_async(now: float | None = None) -> dict:

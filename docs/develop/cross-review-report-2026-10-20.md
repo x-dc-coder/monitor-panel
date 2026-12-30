@@ -1,19 +1,6 @@
----
-mdlineage:
-  schema: 1
-  id: monitor-panel.cross-review-20261020
-  kind: report
-  status: active
-  topics: [cross-review, security, correctness]
-  created_at: 2026-10-20
-  updated_at: 2026-10-20
-  relations:
-    - type: related_to
-      target: monitor-panel.tech-design
-      reason: 审查对象为技术方案落地后的代码库（master a803ace），结论按方案fail-fast理念组织
----
-
 # 双模型交叉审查报告（2026-10-20）
+
+> 更新日期：2026-10-20 · 关联模块：monitor / api / ui / ops（关联：[0001-monitor-tech-architecture.md](../engineering/design/0001-monitor-tech-architecture.md) · [0001-api-backend-contract.md](../engineering/spec/0001-api-backend-contract.md)）
 
 > 审查方式：glm-5.3 与 Atria-Dawn 两个独立模型按同一任务书对全仓做只读问题排查，
 > 主会话对每条发现逐条核实代码证据（含 ASGI 层实测复现），按交叉一致性定级。

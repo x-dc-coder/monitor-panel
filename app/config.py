@@ -175,7 +175,7 @@ GRM_BASE_URL = _env("MONITOR_GRM_BASE_URL", "https://releases.monitor.dc-sy.cn")
 UPDATE_PROVIDERS = _env_json("MONITOR_UPDATE_PROVIDERS", ["grm"])
 
 # ================= 服务台账（issue #2：端口约定驱动自动发现） =================
-# 约定区：自定义项目/网站统一绑定 [lo, hi] 内端口（文档 docs/架构设计/服务台账与端口约定.md），
+# 约定区：自定义项目/网站统一绑定 [lo, hi] 内端口（文档 docs/engineering/design/0003-monitor-service-registry-ports.md），
 # 面板自动扫描该区间完成服务发现 + 探活；区间外固定端口走 manual 登记（db source=manual）。
 SERVICES_PORT_RANGE = _env_json("MONITOR_SERVICES_PORT_RANGE", [10000, 19999])
 SERVICES_ALIASES = _env_json("MONITOR_SERVICES_ALIASES", {      # {"ip:port": "显示名"}
@@ -190,7 +190,7 @@ SERVICES_ALIASES = _env_json("MONITOR_SERVICES_ALIASES", {      # {"ip:port": "�
 #   host=Host 头/SNI 域名（nginx 虚拟主机按域名路由，IP 探测会 404）；https=TLS 探测；
 #   path=请求路径（如 /metrics）；"*"=所有设备，"local"=本机 127.0.0.1
 SERVICES_EXTRA_PORTS = _env_json("MONITOR_SERVICES_EXTRA_PORTS", {
-    # 云上核心服务（docs/架构设计/服务台账与端口约定.md 台账：约定区外固定端口，local=本机 127.0.0.1）
+    # 云上核心服务（docs/engineering/design/0003-monitor-service-registry-ports.md 台账：约定区外固定端口，local=本机 127.0.0.1）
     "local": [8000, 8787, 5212, 9000, 5432],
 })
 # 服务公网直达地址：{"ip:port": "https://..."}，面板链接用它；未配置的内网/回环地址仅展示标记
@@ -198,6 +198,9 @@ SERVICES_PUBLIC_URLS = _env_json("MONITOR_SERVICES_PUBLIC_URLS", {})
 # 探测范围声明文件（terraform 生成，见 linux-ops/terraform/probe_scope.tf）：
 # 由云防火墙/安全组声明集推导「公网视角」端口范围；文件不存在时静默跳过。
 SERVICES_SCOPE_FILE = _env("MONITOR_SERVICES_SCOPE_FILE", "")
+# 主动端口扫描开关（issue #16 止血）：默认关闭 10000-19999 分片扫描与非本机 Tailscale LAN 探测
+SERVICES_ACTIVE_SCAN_ENABLED = _env_bool("MONITOR_SERVICES_ACTIVE_SCAN_ENABLED", False)
+SERVICES_SCAN_LAN_DEVICES = _env_bool("MONITOR_SERVICES_SCAN_LAN_DEVICES", False)
 SERVICES_SCAN_BATCH = _env_int("MONITOR_SERVICES_SCAN_BATCH", 256)   # 每轮每设备扫描端口数（分片）
 SERVICES_CONNECT_TIMEOUT = _env_float("MONITOR_SERVICES_CONNECT_TIMEOUT", 1.5)
 SERVICES_HTTP_TIMEOUT = _env_float("MONITOR_SERVICES_HTTP_TIMEOUT", 2.0)
@@ -245,9 +248,6 @@ THRESHOLDS = {
     "ts_key_crit_days": _env_int("MONITOR_THRESHOLD_TS_KEY_CRIT_DAYS", 3),
 }
 ALERT_COOLDOWN_S = _env_float("MONITOR_ALERT_COOLDOWN_S", 1800)   # 同类告警 30min 冷却
-# TaiShan 停报看门狗阈值：timer 周期 30min 的 3 倍
-TAISHAN_STALE_S = _env_int("MONITOR_TAISHAN_STALE_S", 5400)
-TAISHAN_WATCHDOG_INTERVAL_S = _env_int("MONITOR_TAISHAN_WATCHDOG_INTERVAL_S", 600)
 NETWORK_PROBE_ALERT = _env_bool("MONITOR_NETWORK_PROBE_ALERT", False)  # 探测告警默认关
 
 # ================= 数据库 =================
@@ -263,7 +263,8 @@ TAILSCALE_CMD = _env("MONITOR_TAILSCALE_CMD", "tailscale")
 HEADSCALE_CMD = _env("MONITOR_HEADSCALE_CMD", "headscale")
 PING_CMD = _env("MONITOR_PING_CMD", "ping")
 
-# ================= ingest（二期预留，默认 404） =================
+# ================= ingest（已上线：nginx 豁免 Basic Auth，Bearer token 鉴权） =================
+# 未显式启用时返回 404（避免未配置场景误暴露）；启用后必须配置 MONITOR_INGEST_TOKEN
 INGEST_ENABLED = _env_bool("MONITOR_INGEST_ENABLED", False)
 INGEST_TOKEN = _env("MONITOR_INGEST_TOKEN", "")
 # 设备表残留清理阈值：连续 N 天未出现在 tailscale status 的行由 cleanup 移除
